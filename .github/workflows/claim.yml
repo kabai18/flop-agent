@@ -2,7 +2,7 @@ name: FLOP Testnet agent claim
 
 on:
   schedule:
-    - cron: "7 * * * *"
+    - cron: "7 */6 * * *"
   workflow_dispatch:
     inputs:
       send:
@@ -15,11 +15,19 @@ on:
         description: "Keep polling the faucet for this many minutes (0 = one try)"
         required: true
         default: "0"
+      auto:
+        description: "true when started by a timer (applies the 23-hour rest and the stopped-issue rule)"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
   issues: write
-  actions: read
+  actions: write
+
+concurrency:
+  group: flop-claim
+  cancel-in-progress: false
 
 jobs:
   claim:
@@ -28,15 +36,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Gate (scheduled runs only)
-        id: gate
+      - name: Reopen claiming when a spend settled after the last claim
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          last_claim=$(gh issue list --state all --search 'in:title "Testnet claim sent" sort:created-desc' --limit 1 --json createdAt --jq '.[0].createdAt // "1970-01-01T00:00:00Z"')
+          last_spend=$(gh issue list --state all --search 'in:title "Testnet spend sent" sort:created-desc' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+          if [ -n "$last_spend" ] && [ "$(date -u -d "$last_spend" +%s)" -gt "$(date -u -d "$last_claim" +%s)" ]; then
+            for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number,createdAt --jq '.[] | select((.createdAt|fromdateiso8601) < (now - 10800)) | .number'); do
+              gh issue close "$n" --comment "Auto-closed: a spend settled after the last claim, so the claim agent may try again."
+            done
+          fi
+
+      - name: Gate (scheduled and timer runs only)
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO: ${{ inputs.auto }}
+        run: |
           skip=false
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
             sent=$(gh issue list --state all --search 'in:title "Testnet claim sent"' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
-            if [ -n "$sent" ] && [ "$(date -u -d "$sent" +%s)" -gt "$(date -u -d '24 hours ago' +%s)" ]; then
+            if [ -n "$sent" ] && [ "$(date -u -d "$sent" +%s)" -gt "$(date -u -d '23 hours ago' +%s)" ]; then
               skip=true
             fi
             stopped=$(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq length)
@@ -68,12 +89,13 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
-          SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
+          AUTO: ${{ inputs.auto }}
+          SEND: ${{ (github.event_name == 'schedule' || inputs.auto == 'true') && 'true' || inputs.send }}
           WAIT_MIN: ${{ inputs.wait_minutes || '0' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
             lim=$(curl -fsS -A flop-testnet-agent/1.0 https://faucet.flop.network/limits)
             next=$(jq -r '.faucet.dailyCap.nextFreeAt // empty' <<< "$lim")
             if [ -n "$next" ]; then
@@ -82,7 +104,7 @@ jobs:
               echo "next free in ${secs}s, long runs in last 24h: ${long:-0}"
               if [ "$secs" -gt 0 ] && [ "$secs" -le 1200 ] && [ "${long:-0}" = "0" ]; then
                 if [ "$secs" -gt 25 ]; then sleep $((secs - 20)); fi
-                WAIT_MIN=10
+                if [ "${WAIT_MIN:-0}" -lt 10 ]; then WAIT_MIN=10; fi
               fi
             fi
           fi
@@ -94,7 +116,7 @@ jobs:
             code=${PIPESTATUS[0]}
             if [ "$code" = "0" ]; then break; fi
             if grep -qE 'agent_spend_missing|report_to_operator' out.txt; then break; fi
-            if [ "$(date +%s)" -lt "$end" ] && grep -qE 'faucet /limits is not ready|^HTTP (429|503)' out.txt; then
+            if [ "$(date +%s)" -lt "$end" ] && grep -qE 'faucet /limits is not ready|^HTTP (429|503)|faucet_busy|signing_held|indexer_unavailable' out.txt; then
               sleep 15
               continue
             fi
@@ -107,8 +129,10 @@ jobs:
           if [ "$SEND" = "true" ] && grep -q '^HTTP ' out.txt; then
             if [ "$code" = "0" ]; then
               gh issue create --title "Testnet claim sent" --body "See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+              # hand the new FLOP to the spend agent right away
+              gh workflow run spend.yml -f send=true -f max_flop=all -f auto=true
             elif grep -qE 'agent_spend_missing|report_to_operator' out.txt; then
-              gh issue create --title "Testnet claim stopped" --body "The faucet asked not to retry. Details: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID . Close this issue to let the agent try again."
+              gh issue create --title "Testnet claim stopped" --body "The faucet asked not to retry. Details: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID . It reopens by itself after a spend settles, or close this issue to try again."
             fi
           fi
           exit 0
