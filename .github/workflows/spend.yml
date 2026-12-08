@@ -6,15 +6,19 @@ on:
   workflow_dispatch:
     inputs:
       send:
-        description: "false = dry run (find and check miners only), true = pay"
+        description: "false = dry run (checks the fee and finds miners only), true = pay"
         required: true
         default: "false"
         type: choice
         options: ["false", "true"]
       max_flop:
-        description: "FLOP to pay in one session, or the word all (whole balance minus fee reserve)"
+        description: "FLOP to pay in one session, or the word all (whole balance minus the fee reserve)"
         required: true
         default: "all"
+      max_fee:
+        description: "Highest network fee (FLOP) accepted for opening a channel; above it the run skips"
+        required: true
+        default: "1.3"
       auto:
         description: "true when started by the claim agent (respects the spend-stopped issue)"
         required: false
@@ -40,7 +44,7 @@ concurrency:
 jobs:
   spend:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -84,12 +88,13 @@ jobs:
           done
           wc -c comments.txt
 
-      - name: Find a miner and spend the whole balance (retry until one session settles)
+      - name: Spend the whole balance (up to three sessions, three miners each)
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
-          SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
+          SEND: ${{ (github.event_name == 'schedule' || inputs.auto == 'true') && 'true' || inputs.send }}
           MAX_FLOP: ${{ inputs.max_flop || 'all' }}
+          MAX_OPEN_FEE: ${{ inputs.max_fee || '1.3' }}
           MINER: ${{ inputs.miner }}
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
@@ -100,17 +105,24 @@ jobs:
           success=0
           unknown=0
           nofunds=0
-          code=1
+          code=0
+          start=$(date +%s)
           while [ "$attempt" -le "$max_attempts" ]; do
-            echo "=== attempt $attempt of $max_attempts"
+            if [ "$attempt" -gt 1 ] && [ $(( $(date +%s) - start )) -gt 4200 ]; then
+              echo "time budget of this run is used; the next run will try again"
+              break
+            fi
+            echo "=== session $attempt of $max_attempts"
             node spend.mjs 2>&1 | tee out.txt
             code=${PIPESTATUS[0]}
             if [ "$SEND" != "true" ]; then break; fi
             if [ "$code" = "0" ] && grep -q '^SPEND OK' out.txt; then success=1; break; fi
             if grep -qE 'outcome unknown|retain the original intent' out.txt; then unknown=1; break; fi
             if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
+            if grep -q 'fee burn limit reached' out.txt; then break; fi
+            if grep -qE 'cannot read the network open fee|above the limit' out.txt; then break; fi
             attempt=$((attempt+1))
-            if [ "$attempt" -le "$max_attempts" ]; then sleep 180; fi
+            if [ "$attempt" -le "$max_attempts" ]; then sleep 120; fi
           done
 
           if [ "$SEND" != "true" ]; then
@@ -128,14 +140,14 @@ jobs:
           fi
 
           if [ "$unknown" = "1" ]; then
-            gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown. Do not retry blindly. Find the channel id in the run log, check it on the explorer, then close this issue to let automatic spends resume. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown. Do not retry blindly. Find the channel id in the run log, run the recover workflow with it, then close this issue to let automatic spends resume. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             exit 1
           fi
 
           if [ "$nofunds" = "1" ]; then
-            echo "Not enough free FLOP right now. Waiting for the next faucet grant."
+            echo "Not enough free FLOP right now (the balance must cover the minimum escrow plus the fee reserve). Waiting for the next faucet grant."
             exit 0
           fi
 
-          echo "No session settled in this run. Will try again on the next run."
-          exit 1
+          echo "No session settled in this run (network fee above the limit, or miners busy or offline). Nothing was lost beyond failed-attempt fees; the next run will try again."
+          exit 0
