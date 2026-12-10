@@ -44,6 +44,46 @@ const idHex = (x) => (typeof x === "string" ? x.replace(/^0x/, "") : hex(x));
 const fmt = (w) => (Number(w / 10_000_000_000_000n) / 100000).toFixed(5);
 const num = (s) => Number(String(s).replace(/,/g, ""));
 
+// The question sent in each paid session. PROMPT (an Actions variable) overrides it; otherwise one of these
+// is picked at random, so wallets and runs do not all send the same sentence.
+const PROMPTS = [
+  "Explain in one sentence what a hash function does.",
+  "Give me one tip for learning a new language faster.",
+  "What is the difference between a process and a thread, in one sentence?",
+  "Suggest a name for a small coffee shop that sells books.",
+  "Why is the sky blue? Answer in one sentence.",
+  "Describe how a binary search works in one sentence.",
+  "Give one reason to drink more water during the day.",
+  "What does an API do, in simple words?",
+  "Write one short line about the sea at night.",
+  "What is a good first step when debugging a program?",
+  "Explain what an escrow is in one sentence.",
+  "Name one healthy snack that is quick to prepare.",
+  "What is the capital of Australia, and one fact about it?",
+  "Explain recursion to a beginner in one sentence.",
+  "Give one tip for a calm morning routine.",
+  "What is inflation, in one short sentence?",
+  "Suggest a title for a story about a lost umbrella.",
+  "How do plants make food from sunlight, in one sentence?",
+  "What is the main idea of supply and demand?",
+  "Give one tip to keep a laptop battery healthy.",
+  "Explain what a database index is in one sentence.",
+  "Why do cats purr? Answer briefly.",
+  "Suggest one weekend activity that costs nothing.",
+  "What is the difference between weather and climate?",
+  "Give a short reminder to stretch while working.",
+  "Describe what a blockchain is in one sentence.",
+  "What makes a password strong? Answer in one sentence.",
+  "Suggest one way to save a little money each week.",
+  "Explain what machine learning is to a ten year old.",
+  "What is a good question to ask at the end of an interview?",
+];
+const pickPrompt = () => {
+  const custom = (process.env.PROMPT || "").trim();
+  if (custom) return custom.slice(0, 300);
+  return PROMPTS[Math.floor(Math.random() * PROMPTS.length)];
+};
+
 // Miners whose paid session failed are remembered between runs (the workflow restores and saves this file).
 const BAD_FILE = ".bad-miners.json";
 const BAD_MS = Number(process.env.BAD_HOURS || 6) * 3600 * 1000;
@@ -323,18 +363,41 @@ async function capacityOk(api, miner) {
   return true;
 }
 
+// Reads a channel's state from finalized storage on a fresh connection.
+// Returns "none" (no such channel), the state name (Open, PendingAck, Settling, Closed, ...) or null when unreadable.
+async function channelName(id) {
+  let a = null;
+  try {
+    a = await connect();
+    const head = await a.rpc.chain.getFinalizedHead();
+    const at = await a.at(head);
+    const ch = await at.query.computeChannel.channels(id);
+    if (ch.isNone) return "none";
+    const human = ch.unwrap().toHuman();
+    const sf = human && human.state;
+    return typeof sf === "string" ? sf : Object.keys(sf || {})[0] || "unknown";
+  } catch {
+    return null;
+  } finally {
+    try { if (a) await a.disconnect(); } catch {}
+  }
+}
+
 // One paid session. Returns { ok: true, result } or { ok: false }.
 // A channel with an unknown outcome stops the whole run with exit 1.
 async function runOne(api, pair, c, esc, label) {
   let preparedId = null;
+  let verified = false;
   const timer = { id: null };
   try {
+    const userText = pickPrompt();
+    console.log(`${label} question: ${userText}`);
     const chat = {
       version: "flop.chat-turn.v2",
       model: c.slug,
       messages: [
         { role: "system", content: "/no_think\nAnswer in one short sentence." },
-        { role: "user", content: "Say hello in one short sentence. /no_think" },
+        { role: "user", content: userText + " /no_think" },
       ],
       max_tokens: 64,
     };
@@ -353,7 +416,7 @@ async function runOne(api, pair, c, esc, label) {
           preparedId = idHex(intent.channelId);
           console.log(`${label} channel prepared:`, preparedId);
         },
-        onVerified: async () => { console.log(`${label} reply verified`); },
+        onVerified: async () => { verified = true; console.log(`${label} reply verified`); },
       }),
       new Promise((_, rej) => { timer.id = setTimeout(() => rej(new Error("session timeout")), SESSION_TIMEOUT_MS); }),
     ]);
@@ -364,7 +427,30 @@ async function runOne(api, pair, c, esc, label) {
     const msg = String(e?.message || e).slice(0, 300);
     console.log(`${label} session failed:`, msg);
     if (msg === "session timeout") stop(`open outcome unknown; session timed out${preparedId ? " (channel " + preparedId + ")" : " before a channel was prepared"}; not retrying. Check the explorer before running again.`);
-    if (/outcome unknown/i.test(msg)) stop("open outcome unknown; not retrying. Keep the channel id printed above.");
+    if (/outcome unknown/i.test(msg)) {
+      // The connection may simply have dropped. Read the channel on a fresh connection instead of giving up.
+      const m = String(e?.message || e).match(/0x[0-9a-fA-F]{64}/);
+      const cid = m ? m[0] : preparedId ? "0x" + preparedId.replace(/^0x/, "") : null;
+      if (!cid) stop("open outcome unknown; no channel id was captured; not retrying. Look for the channel id in the log above.");
+      console.log(`outcome unknown; checking channel ${cid} on a fresh connection (up to about 3 minutes)...`);
+      let state = null;
+      for (let k = 0; k < 9; k++) {
+        await sleep(20000);
+        state = await channelName(cid);
+        console.log(`channel state check ${k + 1}/9:`, state === null ? "unreadable" : state);
+        if (state === "none" || (state && /Closed|Settled/i.test(state))) break;
+      }
+      let r;
+      if (state === "none" || (state && /Closed|Settled/i.test(state))) r = "gone";
+      else r = await selfRecover(pair, cid);
+      if (r === "failed") stop(`open outcome unknown; the channel could not be checked or refunded (channel ${cid}); escrow may still be locked. Run the recover workflow with this channel id before spending again.`);
+      console.log("channel check result:", r);
+      if (r === "gone" && verified) {
+        console.log("the channel is closed and the reply was verified before the connection dropped, so the session counts as paid");
+        return { ok: true, result: { channelId: cid, settleTx: "(settled while reconnecting)", reply: "(reply verified before the connection dropped)" } };
+      }
+      return { ok: false, msg };
+    }
     if (/recovery failed/i.test(msg)) {
       if (!preparedId) stop("open outcome unknown; on-chain recovery failed and no channel id was captured; run the recover workflow with the channel id from the log.");
       console.log("the SDK could not refund the escrow; trying our own refund on a fresh connection...");
